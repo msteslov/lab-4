@@ -275,16 +275,7 @@ void MainWindow::handleNetworkFinished() {
     const QVector<QVariantMap> rows = parseRows(doc.array());
     m_originalRows = rows;
 
-    QSet<QString> columnSet;
-    for (const QVariantMap &row : rows) {
-        for (auto it = row.constBegin(); it != row.constEnd(); ++it) {
-            columnSet.insert(it.key());
-        }
-    }
-    m_columnOrder = columnSet.values();
-    std::sort(m_columnOrder.begin(), m_columnOrder.end(), [](const QString &left, const QString &right) {
-        return left.localeAwareCompare(right) < 0;
-    });
+    m_columnOrder = extractColumns(rows);
 
     updateColumnSelectors();
     updateTable(rows);
@@ -302,6 +293,20 @@ QVector<QVariantMap> MainWindow::parseRows(const QJsonArray &array) const {
         }
     }
     return rows;
+}
+
+QStringList MainWindow::extractColumns(const QVector<QVariantMap> &rows) const {
+    QSet<QString> columnSet;
+    for (const QVariantMap &row : rows) {
+        for (auto it = row.constBegin(); it != row.constEnd(); ++it) {
+            columnSet.insert(it.key());
+        }
+    }
+    QStringList result = columnSet.values();
+    std::sort(result.begin(), result.end(), [](const QString &left, const QString &right) {
+        return left.localeAwareCompare(right) < 0;
+    });
+    return result;
 }
 
 void MainWindow::updateColumnSelectors() {
@@ -409,6 +414,33 @@ void MainWindow::handleStatisticsResult(const QString &column, const QVector<dou
                    .arg(numbers.size()));
 }
 
+QList<MainWindow::DistributionEntry> MainWindow::buildDistribution(const QVector<QVariantMap> &rows,
+                                                                                  const QString &column,
+                                                                                  int &totalCount) const {
+    QMap<QString, int> distribution;
+    for (const QVariantMap &row : rows) {
+        QString key = DataCommon::variantToString(row.value(column)).trimmed();
+        if (key.isEmpty()) {
+            key = tr("(пусто)");
+        }
+        distribution[key] += 1;
+    }
+
+    QList<DistributionEntry> entries;
+    entries.reserve(distribution.size());
+    totalCount = 0;
+    for (auto it = distribution.constBegin(); it != distribution.constEnd(); ++it) {
+        entries.append(qMakePair(it.key(), it.value()));
+        totalCount += it.value();
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const DistributionEntry &a, const DistributionEntry &b) {
+        return a.second > b.second;
+    });
+
+    return entries;
+}
+
 void MainWindow::computeGrouping() {
     const QVector<QVariantMap> rows = datasetModel->rows();
     if (rows.isEmpty()) {
@@ -416,65 +448,43 @@ void MainWindow::computeGrouping() {
     }
 
     const QString column = groupColumnCombo->currentText();
-    QMap<QString, int> distribution;
-    for (const QVariantMap &row : rows) {
-        QString key = DataCommon::variantToString(row.value(column));
-        if (key.trimmed().isEmpty()) {
-            key = tr("(пусто)");
-        }
-        distribution[key] += 1;
-    }
-
-    QList<QPair<QString, int>> pairs;
-    pairs.reserve(distribution.size());
     int total = 0;
-    for (auto it = distribution.constBegin(); it != distribution.constEnd(); ++it) {
-        pairs.append(qMakePair(it.key(), it.value()));
-        total += it.value();
+    const QList<DistributionEntry> entries = buildDistribution(rows, column, total);
+    if (entries.isEmpty()) {
+        chartView->setVisible(false);
+        appendLog(tr("Не удалось построить распределение для '%1'").arg(column));
+        return;
     }
-
-    std::sort(pairs.begin(), pairs.end(), [](const QPair<QString, int> &a, const QPair<QString, int> &b) {
-        return a.second > b.second;
-    });
 
     QStringList lines;
-    for (const auto &pair : pairs) {
-        const double percent = total ? (pair.second * 100.0 / total) : 0.0;
-        lines << tr("%1 — %2 шт. (%3%)").arg(pair.first).arg(pair.second).arg(QString::number(percent, 'f', 1));
+    lines.reserve(entries.size());
+    for (const auto &entry : entries) {
+        const double percent = total ? (entry.second * 100.0 / total) : 0.0;
+        lines << tr("%1 — %2 шт. (%3%)").arg(entry.first).arg(entry.second).arg(QString::number(percent, 'f', 1));
     }
 
-    appendLog(tr("Распределение по '%1':\n%2").arg(column, lines.join('\n')));
-    updateChart(distribution);
+    appendLog(tr("Распределение по '%1':\n%2").arg(column, lines.join("\n")));
+    updateChart(entries, column);
 }
 
-void MainWindow::updateChart(const QMap<QString, int> &distribution) {
+void MainWindow::updateChart(const QList<DistributionEntry> &entries, const QString &columnLabel) {
     QChart *chart = chartView->chart();
     chart->removeAllSeries();
 
-    if (distribution.isEmpty()) {
+    if (entries.isEmpty()) {
         chartView->setVisible(false);
         return;
     }
 
-    QList<QPair<QString, int>> pairs;
-    pairs.reserve(distribution.size());
-    for (auto it = distribution.constBegin(); it != distribution.constEnd(); ++it) {
-        pairs.append(qMakePair(it.key(), it.value()));
-    }
-
-    std::sort(pairs.begin(), pairs.end(), [](const QPair<QString, int> &a, const QPair<QString, int> &b) {
-        return a.second > b.second;
-    });
-
     auto *series = new QPieSeries(chart);
-    int added = 0;
+    constexpr int maxSlices = 5;
     int other = 0;
-    for (const auto &pair : pairs) {
-        if (added < 5) {
-            series->append(QStringLiteral("%1 (%2)").arg(pair.first).arg(pair.second), pair.second);
-            ++added;
+    for (int i = 0; i < entries.size(); ++i) {
+        const auto &entry = entries.at(i);
+        if (i < maxSlices) {
+            series->append(QStringLiteral("%1 (%2)").arg(entry.first, QString::number(entry.second)), entry.second);
         } else {
-            other += pair.second;
+            other += entry.second;
         }
     }
     if (other > 0) {
@@ -482,11 +492,12 @@ void MainWindow::updateChart(const QMap<QString, int> &distribution) {
     }
 
     chart->addSeries(series);
-    chart->setTitle(tr("Распределение: %1").arg(groupColumnCombo->currentText()));
+    chart->setTitle(tr("Распределение: %1").arg(columnLabel));
     chart->legend()->setVisible(true);
     chart->legend()->setAlignment(Qt::AlignBottom);
     chartView->setVisible(true);
 }
+
 
 QVariantMap MainWindow::normalizeRow(const QJsonObject &object) const {
     QVariantMap result;
